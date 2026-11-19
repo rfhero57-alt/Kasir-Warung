@@ -3,7 +3,7 @@
 //======================================================
 
 const WEB_APP_URL = "https://script.google.com/macros/s/AKfycbzYDxO4Rzs6Q9cms0rzfRXQoSkgy2Rk9zeeREDQn5YzGHtmHVUoK7ZFDdnm3Gi05DMt/exec";
-
+                    
 let daftarItem = [];
 let dataBarang = [];
 let total = 0;
@@ -31,7 +31,10 @@ window.onload = function () {
     muatTransaksiDibatalkan();
     muatKodeBarangTerhapus();
     pasangShortcutKasir();
-    
+    // Tarik data terbaru dari Server di latar belakang
+    ambilBarangDariSheet();
+    ambilRiwayatDariSheet();
+    ambilUtangDariSheet();
     // ⚡ Memuat Cache Barang agar langsung tampil (Instan)
     let cacheBarang = localStorage.getItem("cacheDataBarang");
     if (cacheBarang) {
@@ -1509,12 +1512,82 @@ function kembalikanStokLokal(transaksi) {
     isiDropdownDanTabel(dataBarang);
 }
 
+function kirimPostUtangKeCloud(payload) {
+    return fetch(WEB_APP_URL, {
+        method: "POST",
+        mode: "no-cors",
+        body: JSON.stringify(payload)
+    }).catch(function(err) {
+        console.error("Gagal sinkron utang ke cloud:", err);
+    });
+}
+
+function normalisasiDataUtangDariCloud(data) {
+    if (!Array.isArray(data)) return [];
+
+    return data.map(function(item, idx) {
+        // Mendukung format objek dari sheet per-baris maupun format lama jika ada
+        if (item && item.pelanggan !== undefined) {
+            let totalUtang = Number(item.total !== undefined ? item.total : (item.nominal || 0)) || 0;
+            let statusRaw = String(item.status || "belum_lunas").toLowerCase();
+            let isLunas = statusRaw === "lunas";
+            let isBatal = statusRaw === "batal";
+            let dibayar = Number(item.dibayar || (isLunas ? totalUtang : 0)) || 0;
+            let sisa = item.sisa !== undefined
+                ? Number(item.sisa) || 0
+                : (isLunas || isBatal ? 0 : Math.max(totalUtang - dibayar, 0));
+
+            return {
+                id: String(item.id || ("UTG-ROW-" + (item.baris || (idx + 2)))),
+                baris: item.baris || (idx + 2),
+                tanggal: String(item.tanggal || "-"),
+                pelanggan: String(item.pelanggan || "-"),
+                keterangan: String(item.keterangan || ""),
+                total: totalUtang,
+                dibayar: dibayar,
+                sisa: sisa,
+                status: isBatal ? "batal" : (isLunas || sisa <= 0 ? "lunas" : "belum_lunas"),
+                tanggalLunas: item.tanggalLunas || "",
+                pembayaran: Array.isArray(item.pembayaran) ? item.pembayaran : []
+            };
+        }
+        return null;
+    }).filter(Boolean);
+}
+
+function ambilUtangDariSheet() {
+    window.terimaDataUtang = function(data) {
+        if (!Array.isArray(data)) return;
+        let dataCloud = normalisasiDataUtangDariCloud(data);
+
+        // Gabungkan dengan catatan lokal yang mungkin belum sempat masuk ke cloud
+        let lokalBelumSinkron = catatanUtang.filter(function(lokal) {
+            return !dataCloud.some(function(cloud) {
+                return String(cloud.id) === String(lokal.id);
+            });
+        });
+
+        catatanUtang = dataCloud.concat(lokalBelumSinkron);
+        simpanCatatanUtang();
+        renderDaftarUtang();
+    };
+
+    let scriptLama = document.getElementById("loadUtang");
+    if (scriptLama) scriptLama.remove();
+
+    let script = document.createElement("script");
+    script.id = "loadUtang";
+    script.src = WEB_APP_URL + "?callback=terimaDataUtang&tipe=utang";
+    document.body.appendChild(script);
+}
+
 function muatCatatanUtang() {
     try {
         catatanUtang = JSON.parse(localStorage.getItem("catatanUtang")) || [];
     } catch (e) {
         catatanUtang = [];
     }
+    renderDaftarUtang();
 }
 
 function simpanCatatanUtang() {
@@ -1525,23 +1598,45 @@ function simpanUtangDariTransaksi(t) {
     let totalUtang = Number(t.total || 0);
     let dibayar = Number(t.bayarAwal || t.bayar || 0);
     let sisa = Math.max(totalUtang - dibayar, 0);
-    catatanUtang.push({
-        id: buatIdTransaksi(t),
+    let idUtang = buatIdTransaksi(t);
+    let statusUtang = sisa <= 0 ? "lunas" : "belum_lunas";
+
+    let recordUtang = {
+        id: idUtang,
         tanggal: t.tanggal,
         pelanggan: t.pelanggan,
+        keterangan: t.daftar || "",
         total: totalUtang,
         dibayar: dibayar,
         sisa: sisa,
-        status: sisa <= 0 ? "lunas" : "belum_lunas",
+        nominal: sisa > 0 ? sisa : totalUtang,
+        status: statusUtang,
         pembayaran: dibayar > 0 ? [{
             tanggal: t.tanggal,
             jumlah: dibayar,
             catatan: "Pembayaran awal"
         }] : [],
         transaksi: t
-    });
+    };
+
+    catatanUtang.push(recordUtang);
     simpanCatatanUtang();
     renderDaftarUtang();
+
+    kirimPostUtangKeCloud({
+        tipe: "tambah_utang",
+        id: recordUtang.id,
+        tanggal: recordUtang.tanggal,
+        pelanggan: recordUtang.pelanggan,
+        keterangan: recordUtang.keterangan,
+        total: recordUtang.total,
+        dibayar: recordUtang.dibayar,
+        sisa: recordUtang.sisa,
+        nominal: recordUtang.nominal,
+        status: recordUtang.status
+    }).then(function() {
+        setTimeout(ambilUtangDariSheet, 1500);
+    });
 }
 
 function renderDaftarUtang() {
@@ -1550,7 +1645,7 @@ function renderDaftarUtang() {
 
     tbody.innerHTML = "";
     if (catatanUtang.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding:20px;">Belum ada catatan utang.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:20px;">Belum ada catatan utang.</td></tr>`;
         return;
     }
 
@@ -1577,13 +1672,26 @@ function renderDaftarUtang() {
 }
 
 function tandaiUtangLunas(index) {
-    if (!catatanUtang[index]) return;
-    catatanUtang[index].dibayar = Number(catatanUtang[index].total || 0);
-    catatanUtang[index].sisa = 0;
-    catatanUtang[index].status = "lunas";
-    catatanUtang[index].tanggalLunas = new Date().toLocaleString("id-ID");
+    let utang = catatanUtang[index];
+    if (!utang) return;
+    utang.dibayar = Number(utang.total || 0);
+    utang.sisa = 0;
+    utang.status = "lunas";
+    utang.tanggalLunas = new Date().toLocaleString("id-ID");
     simpanCatatanUtang();
     renderDaftarUtang();
+
+    kirimPostUtangKeCloud({
+        tipe: "lunasi_utang",
+        id: utang.id,
+        baris: utang.baris,
+        tanggalLunas: utang.tanggalLunas,
+        dibayar: utang.dibayar,
+        sisa: 0,
+        status: "lunas"
+    }).then(function() {
+        setTimeout(ambilUtangDariSheet, 1500);
+    });
 }
 
 function bukaModalBayarUtang(index) {
@@ -1639,6 +1747,19 @@ function bayarCicilanUtang(index) {
     simpanCatatanUtang();
     tutupModal();
     renderDaftarUtang();
+
+    kirimPostUtangKeCloud({
+        tipe: utang.status === "lunas" ? "lunasi_utang" : "update_utang",
+        id: utang.id,
+        baris: utang.baris,
+        jumlahBayar: jumlah,
+        dibayar: utang.dibayar,
+        sisa: utang.sisa,
+        status: utang.status,
+        tanggalLunas: utang.tanggalLunas || ""
+    }).then(function() {
+        setTimeout(ambilUtangDariSheet, 1500);
+    });
 }
 
 function tandaiUtangBatal(transaksi) {
@@ -1646,9 +1767,20 @@ function tandaiUtangBatal(transaksi) {
     let utang = catatanUtang.find(u => u.id === id);
     if (!utang) return;
     utang.status = "batal";
+    utang.sisa = 0;
     utang.tanggalBatal = new Date().toLocaleString("id-ID");
     simpanCatatanUtang();
     renderDaftarUtang();
+
+    kirimPostUtangKeCloud({
+        tipe: "batal_utang",
+        id: utang.id,
+        baris: utang.baris,
+        status: "batal",
+        tanggalBatal: utang.tanggalBatal
+    }).then(function() {
+        setTimeout(ambilUtangDariSheet, 1500);
+    });
 }
 
 function tampilkanRekapHariIni() {
