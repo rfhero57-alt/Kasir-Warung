@@ -1555,16 +1555,36 @@ function normalisasiDataUtangDariCloud(data) {
     }).filter(Boolean);
 }
 
+function kunciUnikUtang(u) {
+    let id = String(u.id || "").trim();
+    if (id) return "ID:" + id;
+    return [
+        normalisasiNamaPelanggan(u.pelanggan),
+        String(u.tanggal || "").trim(),
+        Number(u.total || 0)
+    ].join("|");
+}
+
 function ambilUtangDariSheet() {
     window.terimaDataUtang = function(data) {
         if (!Array.isArray(data)) return;
         let dataCloud = normalisasiDataUtangDariCloud(data);
 
-        // Gabungkan dengan catatan lokal yang mungkin belum sempat masuk ke cloud
+        let setCloud = new Set(dataCloud.map(function(item) {
+            return kunciUnikUtang(item);
+        }));
+
+        // Juga cek pencocokan pelanggan + tanggal + total agar tidak dobel walau ID sedikit beda
         let lokalBelumSinkron = catatanUtang.filter(function(lokal) {
-            return !dataCloud.some(function(cloud) {
-                return String(cloud.id) === String(lokal.id);
+            let kLokal = kunciUnikUtang(lokal);
+            if (setCloud.has(kLokal)) return false;
+
+            let samaIsi = dataCloud.some(function(cloud) {
+                return normalisasiNamaPelanggan(cloud.pelanggan) === normalisasiNamaPelanggan(lokal.pelanggan)
+                    && Number(cloud.total || 0) === Number(lokal.total || 0)
+                    && String(cloud.tanggal || "").split(",")[0].trim() === String(lokal.tanggal || "").split(",")[0].trim();
             });
+            return !samaIsi;
         });
 
         catatanUtang = dataCloud.concat(lokalBelumSinkron);
@@ -1577,7 +1597,7 @@ function ambilUtangDariSheet() {
 
     let script = document.createElement("script");
     script.id = "loadUtang";
-    script.src = WEB_APP_URL + "?callback=terimaDataUtang&tipe=utang";
+    script.src = WEB_APP_URL + "?callback=terimaDataUtang&tipe=utang&_t=" + Date.now();
     document.body.appendChild(script);
 }
 
@@ -1646,6 +1666,7 @@ function renderDaftarUtang() {
     tbody.innerHTML = "";
     if (catatanUtang.length === 0) {
         tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:20px;">Belum ada catatan utang.</td></tr>`;
+        renderRekapUtangPelanggan();
         return;
     }
 
@@ -1656,6 +1677,7 @@ function renderDaftarUtang() {
         let lunas = utang.status === "lunas";
         let batal = utang.status === "batal";
         if (!batal && sisa <= 0) lunas = true;
+
         tbody.innerHTML += `
             <tr class="${lunas || batal ? "utang-lunas" : ""}">
                 <td>${escapeHTML(utang.tanggal || "-")}</td>
@@ -1669,6 +1691,173 @@ function renderDaftarUtang() {
             </tr>
         `;
     });
+
+    renderRekapUtangPelanggan();
+}
+
+function normalisasiNamaPelanggan(nama) {
+    return String(nama || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function kelompokkanUtangPerPelanggan() {
+    let grup = {};
+
+    catatanUtang.forEach(function(utang, indexAsli) {
+        let namaAsli = String(utang.pelanggan || "-").trim() || "-";
+        let kunci = normalisasiNamaPelanggan(namaAsli);
+        let totalNota = Number(utang.total || 0);
+        let dibayarNota = Number(utang.dibayar || 0);
+        let batal = utang.status === "batal";
+        let sisaNota = batal
+            ? 0
+            : (utang.sisa !== undefined ? Math.max(Number(utang.sisa) || 0, 0) : Math.max(totalNota - dibayarNota, 0));
+        let lunas = !batal && (utang.status === "lunas" || sisaNota <= 0);
+
+        if (!grup[kunci]) {
+            grup[kunci] = {
+                kunci: kunci,
+                pelanggan: namaAsli,
+                totalUtang: 0,
+                totalDibayar: 0,
+                totalSisa: 0,
+                jumlahNota: 0,
+                jumlahNotaAktif: 0,
+                nota: []
+            };
+        }
+
+        if (!batal) {
+            grup[kunci].totalUtang += totalNota;
+            grup[kunci].totalDibayar += dibayarNota;
+            grup[kunci].totalSisa += sisaNota;
+            grup[kunci].jumlahNotaAktif += 1;
+        }
+        grup[kunci].jumlahNota += 1;
+
+        grup[kunci].nota.push({
+            indexAsli: indexAsli,
+            id: utang.id || "-",
+            tanggal: utang.tanggal || "-",
+            keterangan: utang.keterangan || utang.transaksi?.daftar || "-",
+            total: totalNota,
+            dibayar: dibayarNota,
+            sisa: sisaNota,
+            lunas: lunas,
+            batal: batal
+        });
+    });
+
+    return Object.values(grup).sort(function(a, b) {
+        return b.totalSisa - a.totalSisa || a.pelanggan.localeCompare(b.pelanggan, "id");
+    });
+}
+
+function renderRekapUtangPelanggan() {
+    let wadah = document.getElementById("rekapUtangPelanggan");
+    if (!wadah) return;
+
+    let daftarPelanggan = kelompokkanUtangPerPelanggan();
+    if (daftarPelanggan.length === 0) {
+        wadah.innerHTML = `<p style="color:var(--muted); font-size:13px;">Belum ada rekap utang pembeli.</p>`;
+        return;
+    }
+
+    wadah.innerHTML = daftarPelanggan.map(function(p) {
+        let statusTeks = p.totalSisa > 0
+            ? `<strong style="color:var(--red);">Sisa: ${formatRupiah(p.totalSisa)}</strong>`
+            : `<span style="color:var(--green-dark); font-weight:bold;">Lunas / Tidak ada sisa</span>`;
+
+        let kunciEncoded = escapeHTML(encodeURIComponent(p.kunci));
+        let tombolBayarSekaligus = p.totalSisa > 0
+            ? `<button class="btn-mini" type="button" onclick="bukaModalBayarSekaligusPelanggan('${kunciEncoded}')">Bayar Sekaligus</button>`
+            : "";
+
+        return `
+            <div class="rekap-utang-card" style="border:1px solid #ddd; border-radius:8px; padding:10px 12px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+                <div>
+                    <div><strong>${escapeHTML(p.pelanggan)}</strong> <span style="font-size:12px; color:var(--muted);">(${p.jumlahNotaAktif} nota aktif / ${p.jumlahNota} total nota)</span></div>
+                    <div style="font-size:13px; margin-top:2px;">Total Utang: ${formatRupiah(p.totalUtang)} | ${statusTeks}</div>
+                </div>
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                    <button class="btn-mini secondary-button" type="button" onclick="bukaModalNotaPelanggan('${kunciEncoded}')">Lihat Nota</button>
+                    ${tombolBayarSekaligus}
+                </div>
+            </div>
+        `;
+    }).join("");
+}
+function bukaModalNotaPelanggan(kunciEncoded) {
+    let kunci = decodeURIComponent(kunciEncoded || "");
+    let grup = kelompokkanUtangPerPelanggan().find(function(item) {
+        return item.kunci === kunci;
+    });
+    if (!grup) return;
+
+    let daftarNotaHTML = grup.nota.map(function(n, idx) {
+        let labelStatus = n.batal
+            ? `<span style="color:var(--muted);">Batal</span>`
+            : (n.lunas
+                ? `<span style="color:var(--green-dark); font-weight:bold;">Lunas</span>`
+                : `<span style="color:var(--red); font-weight:bold;">Sisa ${formatRupiah(n.sisa)}</span>`);
+
+        let tombolBayar = (!n.lunas && !n.batal)
+            ? `<button class="btn-mini" type="button" onclick="tutupModal(); setTimeout(() => bukaModalBayarUtang(${n.indexAsli}), 50);">Bayar Nota</button>`
+            : "";
+
+        return `
+            <div style="border:1px solid #e2e2e2; border-radius:8px; padding:10px; margin-bottom:8px; background:#fafafa;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                    <strong>Nota #${idx + 1}</strong>
+                    <span>${labelStatus}</span>
+                </div>
+                <div style="font-size:12px; color:var(--muted); margin:2px 0 6px;">Tanggal: ${escapeHTML(n.tanggal)}</div>
+                <pre style="white-space:pre-wrap; font-family:inherit; font-size:12px; margin:0 0 6px; background:#fff; padding:6px; border-radius:4px; border:1px solid #eee;">${escapeHTML(n.keterangan)}</pre>
+                <div style="display:flex; justify-content:space-between; align-items:center; font-size:12px; gap:8px; flex-wrap:wrap;">
+                    <span>Total: <strong>${formatRupiah(n.total)}</strong> | Dibayar: <strong>${formatRupiah(n.dibayar)}</strong></span>
+                    ${tombolBayar}
+                </div>
+            </div>
+        `;
+    }).join("");
+
+    let kunciUrlAman = escapeHTML(encodeURIComponent(grup.kunci));
+    let tombolBayarSekaligus = grup.totalSisa > 0
+        ? `<div style="margin-top:8px;"><button class="btn-mini" type="button" onclick="bukaModalBayarSekaligusPelanggan('${kunciUrlAman}')">Bayar Sekaligus (${formatRupiah(grup.totalSisa)})</button></div>`
+        : "";
+
+    let modalCard = document.querySelector("#modalOverlay .modal-card");
+    let modalBody = document.getElementById("modalBody");
+    let modalFooter = document.getElementById("modalFooter");
+
+    if (modalCard) {
+        modalCard.style.maxHeight = "85vh";
+        modalCard.style.display = "flex";
+        modalCard.style.flexDirection = "column";
+        modalCard.style.overflow = "hidden";
+    }
+    if (modalBody) {
+        modalBody.style.overflowY = "auto";
+        modalBody.style.maxHeight = "60vh";
+        modalBody.style.paddingRight = "6px";
+    }
+    if (modalFooter) {
+        modalFooter.style.flexShrink = "0";
+    }
+
+    document.getElementById("modalTitleGeneral").innerText = "Daftar Nota Utang — " + grup.pelanggan;
+    document.getElementById("modalBody").innerHTML = `
+        <div style="margin-bottom:10px; padding:8px 10px; background:#f3f6f5; border-radius:6px; font-size:13px;">
+            <div>Total Utang: <strong>${formatRupiah(grup.totalUtang)}</strong></div>
+            <div>Sudah Dibayar: <strong>${formatRupiah(grup.totalDibayar)}</strong></div>
+            <div>Total Sisa Utang: <strong style="color:var(--red);">${formatRupiah(grup.totalSisa)}</strong></div>
+            ${tombolBayarSekaligus}
+        </div>
+        <div>${daftarNotaHTML}</div>
+    `;
+    document.getElementById("modalFooter").innerHTML = `
+        <button class="secondary-button" onclick="tutupModal()">Tutup</button>
+    `;
+    document.getElementById("modalOverlay").style.display = "flex";
 }
 
 function tandaiUtangLunas(index) {
@@ -1781,6 +1970,143 @@ function tandaiUtangBatal(transaksi) {
     }).then(function() {
         setTimeout(ambilUtangDariSheet, 1500);
     });
+}
+
+function bukaModalBayarSekaligusPelanggan(kunciEncoded) {
+    let kunci = decodeURIComponent(kunciEncoded || "");
+    let grup = kelompokkanUtangPerPelanggan().find(function(item) {
+        return item.kunci === kunci;
+    });
+    if (!grup) return;
+
+    let sisaTotal = Number(grup.totalSisa || 0);
+    if (sisaTotal <= 0) {
+        alert("Pelanggan ini sudah tidak memiliki sisa utang aktif.");
+        return;
+    }
+
+    let modalCard = document.querySelector("#modalOverlay .modal-card");
+    let modalBody = document.getElementById("modalBody");
+    let modalFooter = document.getElementById("modalFooter");
+
+    if (modalCard) {
+        modalCard.style.maxHeight = "85vh";
+        modalCard.style.display = "flex";
+        modalCard.style.flexDirection = "column";
+        modalCard.style.overflow = "hidden";
+    }
+    if (modalBody) {
+        modalBody.style.overflowY = "auto";
+        modalBody.style.maxHeight = "60vh";
+        modalBody.style.paddingRight = "6px";
+    }
+    if (modalFooter) {
+        modalFooter.style.flexShrink = "0";
+    }
+
+    document.getElementById("modalTitleGeneral").innerText = "Bayar Sekaligus — " + grup.pelanggan;
+    document.getElementById("modalBody").innerHTML = `
+        <p>Pelanggan: <strong>${escapeHTML(grup.pelanggan)}</strong> (${grup.jumlahNotaAktif} nota aktif)</p>
+        <p>Total Utang: <strong>${formatRupiah(grup.totalUtang)}</strong> | Sudah Dibayar: <strong>${formatRupiah(grup.totalDibayar)}</strong></p>
+        <p>Total Sisa Utang: <strong style="color:var(--red);">${formatRupiah(sisaTotal)}</strong></p>
+        <div class="filter-group">
+            <label for="jumlahBayarSekaligus">Jumlah pembayaran sekaligus</label>
+            <input type="number" id="jumlahBayarSekaligus" placeholder="Contoh: 50000" max="${sisaTotal}" value="${sisaTotal}">
+        </div>
+        <div style="margin-top:8px;">
+            <button class="btn-mini secondary-button" type="button" onclick="document.getElementById('jumlahBayarSekaligus').value = ${sisaTotal};">Isi Lunasi Semua (${formatRupiah(sisaTotal)})</button>
+        </div>
+    `;
+    document.getElementById("modalFooter").innerHTML = `
+        <button class="secondary-button" onclick="tutupModal()">Batal</button>
+        <button id="btnSimpanBayarSekaligus" type="button">Simpan Pembayaran</button>
+    `;
+
+    document.getElementById("btnSimpanBayarSekaligus").addEventListener("click", function() {
+        bayarUtangSekaligusPelanggan(kunci);
+    });
+
+    document.getElementById("modalOverlay").style.display = "flex";
+}
+
+function bayarUtangSekaligusPelanggan(kunci) {
+    let grup = kelompokkanUtangPerPelanggan().find(function(item) {
+        return item.kunci === kunci;
+    });
+    if (!grup) return;
+
+    let sisaTotal = Number(grup.totalSisa || 0);
+    let jumlahBayar = Number(document.getElementById("jumlahBayarSekaligus")?.value || 0);
+
+    if (jumlahBayar <= 0) {
+        return alert("Jumlah pembayaran harus lebih dari 0.");
+    }
+    if (jumlahBayar > sisaTotal) {
+        return alert("Jumlah pembayaran tidak boleh melebihi total sisa utang (" + formatRupiah(sisaTotal) + ").");
+    }
+
+    let sisaDana = jumlahBayar;
+    let waktuBayar = new Date().toLocaleString("id-ID");
+    let daftarSinkron = [];
+
+    // Alokasikan pembayaran dari nota aktif paling awal
+    grup.nota.forEach(function(n) {
+        if (sisaDana <= 0 || n.batal || n.lunas || n.sisa <= 0) return;
+
+        let utang = catatanUtang[n.indexAsli];
+        if (!utang) return;
+
+        let totalNota = Number(utang.total || 0);
+        let dibayarLama = Number(utang.dibayar || 0);
+        let sisaNotaLama = utang.sisa !== undefined
+            ? Math.max(Number(utang.sisa) || 0, 0)
+            : Math.max(totalNota - dibayarLama, 0);
+
+        let potong = Math.min(sisaNotaLama, sisaDana);
+        let dibayarBaru = dibayarLama + potong;
+        let sisaNotaBaru = Math.max(sisaNotaLama - potong, 0);
+        let jadiLunas = sisaNotaBaru <= 0;
+
+        utang.dibayar = dibayarBaru;
+        utang.sisa = sisaNotaBaru;
+        utang.status = jadiLunas ? "lunas" : "belum_lunas";
+        if (jadiLunas) {
+            utang.tanggalLunas = waktuBayar;
+        }
+        if (!Array.isArray(utang.pembayaran)) {
+            utang.pembayaran = [];
+        }
+        utang.pembayaran.push({
+            tanggal: waktuBayar,
+            jumlah: potong,
+            catatan: "Bayar sekaligus"
+        });
+
+        sisaDana -= potong;
+
+        daftarSinkron.push({
+            tipe: jadiLunas ? "lunasi_utang" : "update_utang",
+            id: utang.id,
+            baris: utang.baris,
+            jumlahBayar: potong,
+            dibayar: dibayarBaru,
+            sisa: sisaNotaBaru,
+            status: utang.status,
+            tanggalLunas: utang.tanggalLunas || ""
+        });
+    });
+
+    simpanCatatanUtang();
+    tutupModal();
+    renderDaftarUtang();
+
+    if (daftarSinkron.length > 0) {
+        Promise.all(daftarSinkron.map(function(payload) {
+            return kirimPostUtangKeCloud(payload);
+        })).then(function() {
+            setTimeout(ambilUtangDariSheet, 1500);
+        });
+    }
 }
 
 function tampilkanRekapHariIni() {
